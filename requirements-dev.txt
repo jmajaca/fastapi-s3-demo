@@ -1,0 +1,15 @@
+ruff==0.12.3
+black==25.1.0
+isort==6.0.1
+bandit==1.8.6
+mypy==1.17.0
+
+# types
+types-cachetools==6.1.0.20250717
+types_aiobotocore==2.23.1
+
+# testing
+pytest==8.4.1
+pytest_asyncio==1.1.0
+pytest_mock==3.14.1
+pytest_cov==6.2.1

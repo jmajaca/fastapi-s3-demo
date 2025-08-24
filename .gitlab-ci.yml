@@ -1,0 +1,245 @@
+include:
+  - template: Jobs/Container-Scanning.gitlab-ci.yml
+
+stages:
+  - lint
+  - test
+  - pre_publish
+  - publish
+  - post_publish
+  - pre_deploy
+  - deploy
+  - post_deploy
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - when: always
+
+variables:
+  APP_NAME: fastapi-s3-app
+  HELM_DIR: kubernetes/$APP_NAME
+  HELM_VALUES: >-
+    --values $HELM_DIR/values.$CI_ENVIRONMENT_NAME.yaml 
+    --set config.env.VERSION="$APP_VERSION"
+    --set config.secrets.AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID 
+    --set config.secrets.AWS_SECRET_ACCESS_KEY=$AWS_SECRET_ACCESS_KEY
+    --set config.secrets.AWS_DEFAULT_REGION=$AWS_DEFAULT_REGION
+    --set image.repository="$CI_REGISTRY_IMAGE"
+    --set image.pullPolicy="IfNotPresent"
+    --set image.tag="$APP_VERSION"
+
+isort:
+  image: python:3.13-slim
+  stage: lint
+  before_script:
+    - pip install isort
+  script:
+    - isort --profile black --check .
+
+black:
+  image: python:3.13-slim
+  stage: lint
+  before_script:
+    - pip install black
+  script:
+    - black --check .
+
+ruff:
+  image: python:3.13-slim
+  stage: lint
+  before_script:
+    - pip install ruff
+  script:
+    - ruff check .
+
+bandit:
+  image: python:3.13-slim
+  stage: lint
+  before_script:
+    - pip install bandit
+  script:
+    - bandit -r .
+
+mypy:
+  image: python:3.13-slim
+  stage: lint
+  before_script:
+    - pip install -r requirements.txt
+    - pip install -r requirements-dev.txt
+  script:
+    - mypy --strict .
+  cache:
+    - key: "$CI_COMMIT_REF_SLUG-mypy"
+      paths:
+        - .mypy_cache
+      policy: pull-push
+
+.test_base:
+  image: python:3.13-slim
+  stage: test
+  coverage: '/TOTAL\s+\d+\s+\d+\s+(\d+%)/'
+  before_script:
+    - pip install -r requirements.txt
+    - pip install -r requirements-dev.txt
+  script:
+    - pytest --cov --cov-report term --cov-report xml:coverage.xml --junitxml=report.xml $TESTS_PATH
+  artifacts:
+    reports:
+      junit: report.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+
+unit_tests:
+  extends: .test_base
+  variables:
+    TESTS_PATH: tests/unit/
+
+integration_tests:
+  extends: .test_base
+  variables:
+    TESTS_PATH: tests/integration/
+
+e2e_tests:
+  extends: .test_base
+  variables:
+    TESTS_PATH: tests/e2e/
+  environment:
+    name: staging
+    action: verify
+
+get_version:
+  stage: pre_publish
+  image:
+    name: gittools/gitversion:6.0.2-alpine.3.18-8.0
+    entrypoint: [""]
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - /tools/dotnet-gitversion /output buildserver
+    - APP_VERSION="$(grep 'GitVersion_SemVer' gitversion.properties | cut -d'=' -f2)"
+    - echo "APP_VERSION=$APP_VERSION" > version.env
+  artifacts:
+    reports:
+      dotenv: version.env
+
+publish:
+  stage: publish
+  image: docker:28.3.2
+  variables:
+    IMAGE_TAG: "$CI_REGISTRY_IMAGE:$APP_VERSION"
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  services:
+    - docker:28.3.2-dind
+  before_script:
+    - echo "$CI_JOB_TOKEN" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+  script:
+    - docker build --no-cache -t "$IMAGE_TAG" .
+    - docker push "$IMAGE_TAG"
+  dependencies:
+    - get_version
+
+release:
+  stage: publish
+  image: registry.gitlab.com/gitlab-org/cli:latest
+  before_script:
+    - apk add --no-cache git
+  script:
+    - echo "Creating release $APP_VERSION"
+    - git log "$(git describe --tags --abbrev=0)"..HEAD --pretty=format:"- %s (%h)" > release_notes.md
+  release:
+    tag_name: $APP_VERSION
+    description: |
+      $(cat release_notes.md)
+  dependencies:
+    - get_version
+  needs:
+    - get_version
+    - publish
+
+container_scanning:
+  stage: post_publish
+  variables:
+    CS_IMAGE: $CI_REGISTRY_IMAGE:$APP_VERSION
+  dependencies:
+    - get_version
+
+deploy_diff:
+  stage: pre_deploy
+  image:
+    name: alpine/helm:3.18
+    entrypoint: [""]
+  before_script:
+    - helm plugin install https://github.com/databus23/helm-diff
+  script: 
+    - helm diff --color --context 7 upgrade $APP_NAME $HELM_DIR $HELM_VALUES --namespace $CI_ENVIRONMENT_NAME
+  parallel:
+    matrix:
+      - ENV: ["staging", "production"]
+  environment:
+    name: $ENV
+    action: verify
+
+.deploy_notification_base:
+  image:
+    name: alpine/helm:3.18
+    entrypoint: [""]
+  after_script:
+    - |
+      if [ "$CI_JOB_STATUS" == "success" ]; then
+        SLACK_MESSAGE="$ACTION of $APP_NAME to $CI_ENVIRONMENT_NAME was successful"
+      else
+        SLACK_MESSAGE="$ACTION of $APP_NAME to $CI_ENVIRONMENT_NAME failed, see more - $CI_PIPELINE_URL"
+      fi
+    - |
+      curl -X POST -H 'Content-type: application/json' --data "{\"text\": \"$SLACK_MESSAGE\"}" "$SLACK_WEBHOOK_URL"
+  interruptible: false
+  environment:
+    name: $ENV
+    action: start
+
+.deploy_base:
+  stage: deploy
+  extends: .deploy_notification_base
+  variables:
+    ACTION: "Deploy"
+  before_script:
+    OLD_HELM_REVISION=$(helm history $APP_NAME -n $CI_ENVIRONMENT_NAME | tail -n 1 | awk '{print $1}')
+    echo "OLD_HELM_REVISION_$CI_ENVIRONMENT_NAME=$OLD_HELM_REVISION" > revision.$CI_ENVIRONMENT_NAME.env
+  script:
+    - helm upgrade $APP_NAME $HELM_DIR $HELM_VALUES --namespace $CI_ENVIRONMENT_NAME
+  manual_confirmation: "Are you sure you want to deploy application?"
+  artifacts:
+    reports:
+      dotenv: revision.$CI_ENVIRONMENT_NAME.env
+
+deploy_staging:
+  extends: .deploy_base
+  variables:
+    ENV: staging
+  when: on_success
+
+deploy_production:
+  extends: .deploy_base
+  variables:
+    ENV: production
+  when: manual
+  needs:
+    - deploy_staging
+
+rollback:
+  stage: post_deploy
+  extends: .deploy_notification_base
+  variables:
+    ACTION: "Rollback"
+  script:
+    - helm rollback $APP_NAME "$OLD_HELM_REVISION_$CI_ENVIRONMENT_NAME" --namespace $CI_ENVIRONMENT_NAME
+  when: manual
+  manual_confirmation: "Are you sure you want to rollback application?"
+  allow_failure: true
+  parallel:
+    matrix:
+      - ENV: ["staging", "production"]

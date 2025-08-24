@@ -1,0 +1,7 @@
+fastapi[standard]==0.116.1
+pydantic-settings==2.10.1
+cachetools==6.1.0
+slowapi==0.1.9
+aioboto3==15.0.0
+prometheus_fastapi_instrumentator==7.1.0
+loguru==0.7.3

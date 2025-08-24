@@ -1,0 +1,25 @@
+resources:
+  limits:
+    cpu: 100m
+    memory: 128Mi
+  requests:
+    cpu: 100m
+    memory: 128Mi
+
+autoscaling:
+  enabled: true
+  minReplicas: 1
+  maxReplicas: 1
+
+ingress:
+  hosts:
+    - host: "fastapi-staging.local"
+      paths:
+        - path: /
+          pathType: Prefix
+
+config:
+  env:
+    S3_BUCKET_NAME: "jmajaca-fastapi-staging-bucket"
+    ALLOWED_FILE_TYPES: '["md", "png", "txt"]'
+    LOG_LEVEL: "INFO"
